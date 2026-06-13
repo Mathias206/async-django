@@ -107,7 +107,7 @@ def get_object_or_404(klass, *args, **kwargs):
         )
 
 
-async def aget_object_or_404(klass, *args, **kwargs):
+async def aget_object_or_404(session, klass, *args, **kwargs):
     """See get_object_or_404()."""
     queryset = _get_queryset(klass)
     if not hasattr(queryset, "aget"):
@@ -119,7 +119,7 @@ async def aget_object_or_404(klass, *args, **kwargs):
             f"QuerySet, not '{klass__name}'."
         )
     try:
-        return await queryset.aget(*args, **kwargs)
+        return await queryset.aget(session, *args, **kwargs)
     except queryset.model.DoesNotExist:
         raise Http404(
             _("No %s matches the given query.") % queryset.model._meta.object_name
@@ -151,7 +151,7 @@ def get_list_or_404(klass, *args, **kwargs):
     return obj_list
 
 
-async def aget_list_or_404(klass, *args, **kwargs):
+async def aget_list_or_404(session, klass, *args, **kwargs):
     """See get_list_or_404()."""
     queryset = _get_queryset(klass)
     if not hasattr(queryset, "filter"):
@@ -162,7 +162,7 @@ async def aget_list_or_404(klass, *args, **kwargs):
             "First argument to aget_list_or_404() must be a Model, Manager, or "
             f"QuerySet, not '{klass__name}'."
         )
-    obj_list = [obj async for obj in queryset.filter(*args, **kwargs)]
+    obj_list = [obj async for obj in queryset.filter(*args, **kwargs).aall(session)]
     if not obj_list:
         raise Http404(
             _("No %s matches the given query.") % queryset.model._meta.object_name

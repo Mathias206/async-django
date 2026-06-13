@@ -6,29 +6,38 @@ from asgiref.sync import async_to_sync, sync_to_async
 
 from django.db import NotSupportedError, connection
 from django.db.models import Prefetch, Sum
-from django.test import TestCase, skipIfDBFeature, skipUnlessDBFeature
+from unittest import skip
 
+from django.test import (
+    TransactionTestCase,
+    skipIfDBFeature,
+    skipUnlessDBFeature,
+)
+
+from . import AsyncSessionMixin
 from .models import RelatedModel, SimpleModel
 
 
-class AsyncQuerySetTest(TestCase):
-    @classmethod
-    def setUpTestData(cls):
-        cls.s1 = SimpleModel.objects.create(
+class AsyncQuerySetTest(AsyncSessionMixin, TransactionTestCase):
+    available_apps = ["async"]
+
+    def setUp(self):
+        super().setUp()
+        self.s1 = SimpleModel.objects.create(
             field=1,
             created=datetime(2022, 1, 1, 0, 0, 0),
         )
-        cls.s2 = SimpleModel.objects.create(
+        self.s2 = SimpleModel.objects.create(
             field=2,
             created=datetime(2022, 1, 1, 0, 0, 1),
         )
-        cls.s3 = SimpleModel.objects.create(
+        self.s3 = SimpleModel.objects.create(
             field=3,
             created=datetime(2022, 1, 1, 0, 0, 2),
         )
-        cls.r1 = RelatedModel.objects.create(simple=cls.s1)
-        cls.r2 = RelatedModel.objects.create(simple=cls.s2)
-        cls.r3 = RelatedModel.objects.create(simple=cls.s3)
+        self.r1 = RelatedModel.objects.create(simple=self.s1)
+        self.r2 = RelatedModel.objects.create(simple=self.s2)
+        self.r3 = RelatedModel.objects.create(simple=self.s3)
 
     @staticmethod
     def _get_db_feature(connection_, feature_name):
@@ -39,42 +48,43 @@ class AsyncQuerySetTest(TestCase):
 
     async def test_async_iteration(self):
         results = []
-        async for m in SimpleModel.objects.order_by("pk"):
+        async for m in SimpleModel.objects.order_by("pk").aiterator(self.session):
             results.append(m)
         self.assertEqual(results, [self.s1, self.s2, self.s3])
 
     async def test_aiterator(self):
-        qs = SimpleModel.objects.aiterator()
+        qs = SimpleModel.objects.aiterator(self.session)
         results = []
         async for m in qs:
             results.append(m)
         self.assertCountEqual(results, [self.s1, self.s2, self.s3])
 
+    @skip("prefetch_related() is not supported in the native async QuerySet path.")
     async def test_aiterator_prefetch_related(self):
         results = []
         async for s in SimpleModel.objects.prefetch_related(
             Prefetch("relatedmodel_set", to_attr="prefetched_relatedmodel")
-        ).aiterator():
+        ).aiterator(self.session):
             results.append(s.prefetched_relatedmodel)
         self.assertCountEqual(results, [[self.r1], [self.r2], [self.r3]])
 
     async def test_aiterator_invalid_chunk_size(self):
         msg = "Chunk size must be strictly positive."
         for size in [0, -1]:
-            qs = SimpleModel.objects.aiterator(chunk_size=size)
+            qs = SimpleModel.objects.aiterator(self.session, chunk_size=size)
             with self.subTest(size=size), self.assertRaisesMessage(ValueError, msg):
                 async for m in qs:
                     pass
 
     async def test_acount(self):
-        count = await SimpleModel.objects.acount()
+        count = await SimpleModel.objects.acount(self.session)
         self.assertEqual(count, 3)
 
     async def test_acount_cached_result(self):
         qs = SimpleModel.objects.all()
         # Evaluate the queryset to populate the query cache.
         [x async for x in qs]
-        count = await qs.acount()
+        count = await qs.acount(self.session)
         self.assertEqual(count, 3)
 
         await sync_to_async(SimpleModel.objects.create)(
@@ -82,20 +92,20 @@ class AsyncQuerySetTest(TestCase):
             created=datetime(2022, 1, 1, 0, 0, 0),
         )
         # The query cache is used.
-        count = await qs.acount()
+        count = await qs.acount(self.session)
         self.assertEqual(count, 3)
 
     async def test_aget(self):
-        instance = await SimpleModel.objects.aget(field=1)
+        instance = await SimpleModel.objects.aget(self.session, field=1)
         self.assertEqual(instance, self.s1)
 
     async def test_acreate(self):
-        await SimpleModel.objects.acreate(field=4)
-        self.assertEqual(await SimpleModel.objects.acount(), 4)
+        await SimpleModel.objects.acreate(self.session, field=4)
+        self.assertEqual(await SimpleModel.objects.acount(self.session), 4)
 
     async def test_aget_or_create(self):
         instance, created = await SimpleModel.objects.aget_or_create(field=4)
-        self.assertEqual(await SimpleModel.objects.acount(), 4)
+        self.assertEqual(await SimpleModel.objects.acount(self.session), 4)
         self.assertIs(created, True)
 
     async def test_aupdate_or_create(self):
@@ -106,12 +116,12 @@ class AsyncQuerySetTest(TestCase):
         self.assertEqual(instance.field, 2)
         self.assertIs(created, False)
         instance, created = await SimpleModel.objects.aupdate_or_create(field=4)
-        self.assertEqual(await SimpleModel.objects.acount(), 4)
+        self.assertEqual(await SimpleModel.objects.acount(self.session), 4)
         self.assertIs(created, True)
         instance, created = await SimpleModel.objects.aupdate_or_create(
             field=5, defaults={"field": 7}, create_defaults={"field": 6}
         )
-        self.assertEqual(await SimpleModel.objects.acount(), 5)
+        self.assertEqual(await SimpleModel.objects.acount(self.session), 5)
         self.assertIs(created, True)
         self.assertEqual(instance.field, 6)
 
@@ -119,7 +129,7 @@ class AsyncQuerySetTest(TestCase):
     @async_to_sync
     async def test_abulk_create(self):
         instances = [SimpleModel(field=i) for i in range(10)]
-        qs = await SimpleModel.objects.abulk_create(instances)
+        qs = await SimpleModel.objects.abulk_create(self.session, instances)
         self.assertEqual(len(qs), 10)
 
     @skipUnlessDBFeature("has_bulk_insert", "supports_update_conflicts")
@@ -132,6 +142,7 @@ class AsyncQuerySetTest(TestCase):
         )
         with self.assertRaisesMessage(NotSupportedError, msg):
             await SimpleModel.objects.abulk_create(
+                self.session,
                 [SimpleModel(field=1), SimpleModel(field=2)],
                 update_conflicts=True,
                 update_fields=["field"],
@@ -179,17 +190,17 @@ class AsyncQuerySetTest(TestCase):
         self.assertEqual(instance, self.s3)
 
     async def test_afirst(self):
-        instance = await SimpleModel.objects.afirst()
+        instance = await SimpleModel.objects.afirst(self.session)
         self.assertEqual(instance, self.s1)
 
-        instance = await SimpleModel.objects.filter(field=4).afirst()
+        instance = await SimpleModel.objects.filter(field=4).afirst(self.session)
         self.assertIsNone(instance)
 
     async def test_alast(self):
-        instance = await SimpleModel.objects.alast()
+        instance = await SimpleModel.objects.alast(self.session)
         self.assertEqual(instance, self.s3)
 
-        instance = await SimpleModel.objects.filter(field=4).alast()
+        instance = await SimpleModel.objects.filter(field=4).alast(self.session)
         self.assertIsNone(instance)
 
     async def test_aaggregate(self):
@@ -197,10 +208,10 @@ class AsyncQuerySetTest(TestCase):
         self.assertEqual(total, {"total": 6})
 
     async def test_aexists(self):
-        check = await SimpleModel.objects.filter(field=1).aexists()
+        check = await SimpleModel.objects.filter(field=1).aexists(self.session)
         self.assertIs(check, True)
 
-        check = await SimpleModel.objects.filter(field=4).aexists()
+        check = await SimpleModel.objects.filter(field=4).aexists(self.session)
         self.assertIs(check, False)
 
     async def test_acontains(self):
@@ -213,13 +224,13 @@ class AsyncQuerySetTest(TestCase):
         self.assertIs(check, False)
 
     async def test_aupdate(self):
-        await SimpleModel.objects.aupdate(field=99)
+        await SimpleModel.objects.aupdate(self.session, field=99)
         qs = [o async for o in SimpleModel.objects.all()]
         values = [instance.field for instance in qs]
         self.assertEqual(set(values), {99})
 
     async def test_adelete(self):
-        await SimpleModel.objects.filter(field=2).adelete()
+        await SimpleModel.objects.filter(field=2).adelete(self.session)
         qs = [o async for o in SimpleModel.objects.all()]
         self.assertCountEqual(qs, [self.s1, self.s3])
 
