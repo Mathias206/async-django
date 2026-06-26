@@ -29,6 +29,7 @@ from django.db import (
     transaction,
 )
 from django.db.models import NOT_PROVIDED, ExpressionWrapper, IntegerField, Max, Value
+from django.db.models import signals
 from django.db.models.constants import LOOKUP_SEP
 from django.db.models.deletion import CASCADE, DO_NOTHING, Collector, DatabaseOnDelete
 from django.db.models.expressions import DatabaseDefault
@@ -44,13 +45,6 @@ from django.db.models.functions import Coalesce
 from django.db.models.manager import Manager
 from django.db.models.options import Options
 from django.db.models.query import F, Q
-from django.db.models.signals import (
-    class_prepared,
-    post_init,
-    post_save,
-    pre_init,
-    pre_save,
-)
 from django.db.models.utils import AltersData, make_model_tuple
 from django.utils.encoding import force_str
 from django.utils.hashable import make_hashable
@@ -448,8 +442,6 @@ class ModelBase(type):
             if not index.name:
                 index.set_name_with_model(cls)
 
-        class_prepared.send(sender=cls)
-
     @property
     def _base_manager(cls):
         return cls._meta.base_manager
@@ -508,7 +500,7 @@ class Model(AltersData, metaclass=ModelBase):
         if opts.abstract:
             raise TypeError("Abstract models cannot be instantiated.")
 
-        pre_init.send(sender=cls, args=args, kwargs=kwargs)
+        signals.pre_init.send(sender=cls, args=args, kwargs=kwargs)
 
         # Set up the storage for instance state
         self._state = ModelState()
@@ -612,7 +604,7 @@ class Model(AltersData, metaclass=ModelBase):
                     f"{unexpected_names}"
                 )
         super().__init__()
-        post_init.send(sender=cls, instance=self)
+        signals.post_init.send(sender=cls, instance=self)
 
     @classmethod
     def from_db(cls, db, field_names, values, *, fetch_mode=None):
@@ -710,7 +702,7 @@ class Model(AltersData, metaclass=ModelBase):
     def _is_pk_set(self, meta=None):
         pk_val = self._get_pk_val(meta)
 
-        def _is_set(value):
+        def _is_unset(value):
             return (
                 value is None
                 # Empty value when db_default is used.
@@ -718,8 +710,8 @@ class Model(AltersData, metaclass=ModelBase):
             )
 
         return not (
-            _is_set(pk_val)
-            or (isinstance(pk_val, tuple) and any(_is_set(f) for f in pk_val))
+            _is_unset(pk_val)
+            or (isinstance(pk_val, tuple) and any(_is_unset(f) for f in pk_val))
         )
 
     def get_deferred_fields(self):
@@ -816,10 +808,70 @@ class Model(AltersData, metaclass=ModelBase):
 
         self._state.db = db_instance._state.db
 
-    async def arefresh_from_db(self, using=None, fields=None, from_queryset=None):
-        return await sync_to_async(self.refresh_from_db)(
-            using=using, fields=fields, from_queryset=from_queryset
-        )
+    async def arefresh_from_db(self, session, using=None, fields=None, from_queryset=None):
+        if fields is None:
+            self._prefetched_objects_cache = {}
+        else:
+            prefetched_objects_cache = getattr(self, "_prefetched_objects_cache", ())
+            fields = set(fields)
+            for field in fields.copy():
+                if field in prefetched_objects_cache:
+                    del prefetched_objects_cache[field]
+                    fields.remove(field)
+            if not fields:
+                return
+            if any(LOOKUP_SEP in f for f in fields):
+                raise ValueError(
+                    'Found "%s" in fields argument. Relations and transforms '
+                    "are not allowed in fields." % LOOKUP_SEP
+                )
+
+        if from_queryset is None:
+            hints = {"instance": self}
+            from_queryset = self.__class__._base_manager.db_manager(using, hints=hints)
+        elif using is not None:
+            from_queryset = from_queryset.using(using)
+
+        db_instance_qs = from_queryset.filter(pk=self.pk)
+
+        deferred_fields = self.get_deferred_fields()
+        if fields is not None:
+            db_instance_qs = db_instance_qs.only(*fields)
+        elif deferred_fields:
+            db_instance_qs = db_instance_qs.only(
+                *{
+                    f.attname
+                    for f in self._meta.concrete_fields
+                    if f.attname not in deferred_fields
+                }
+            )
+
+        db_instance = await db_instance_qs.aget(session)
+        non_loaded_fields = db_instance.get_deferred_fields()
+        for field in self._meta.fields:
+            if field.attname in non_loaded_fields:
+                continue
+            if field.concrete:
+                setattr(self, field.attname, getattr(db_instance, field.attname))
+            if field.is_relation:
+                if field.is_cached(db_instance):
+                    field.set_cached_value(self, field.get_cached_value(db_instance))
+                elif field.is_cached(self):
+                    field.delete_cached_value(self)
+
+        for rel in self._meta.related_objects:
+            if (fields is None or rel.name in fields) and rel.is_cached(self):
+                rel.delete_cached_value(self)
+
+        for field in self._meta.private_fields:
+            if (
+                (fields is None or field.name in fields)
+                and field.is_relation
+                and field.is_cached(self)
+            ):
+                field.delete_cached_value(self)
+
+        self._state.db = db_instance._state.db
 
     def serializable_value(self, field_name):
         """
@@ -912,16 +964,56 @@ class Model(AltersData, metaclass=ModelBase):
 
     async def asave(
         self,
+        session,
         *,
         force_insert=False,
         force_update=False,
         using=None,
         update_fields=None,
     ):
-        return await sync_to_async(self.save)(
+        self._prepare_related_fields_for_save(operation_name="save")
+
+        using = using or router.db_for_write(self.__class__, instance=self)
+        if force_insert and (force_update or update_fields):
+            raise ValueError("Cannot force both insert and updating in model saving.")
+
+        deferred_non_generated_fields = {
+            f.attname
+            for f in self._meta.concrete_fields
+            if f.attname not in self.__dict__ and f.generated is False
+        }
+        if update_fields is not None:
+            if not update_fields:
+                return
+            update_fields = frozenset(update_fields)
+            field_names = self._meta._non_pk_concrete_field_names
+            not_updatable_fields = update_fields.difference(field_names)
+            if not_updatable_fields:
+                raise ValueError(
+                    "The following fields do not exist in this model, are m2m "
+                    "fields, primary keys, or are non-concrete fields: %s"
+                    % ", ".join(not_updatable_fields)
+                )
+        elif (
+            not force_insert
+            and deferred_non_generated_fields
+            and using == self._state.db
+            and self._is_pk_set()
+        ):
+            field_names = set()
+            pk_fields = self._meta.pk_fields
+            for field in self._meta.concrete_fields:
+                if field not in pk_fields and not hasattr(field, "through"):
+                    field_names.add(field.attname)
+            loaded_fields = field_names.difference(deferred_non_generated_fields)
+            if loaded_fields:
+                update_fields = frozenset(loaded_fields)
+
+        await self.asave_base(
+            session,
+            using=using,
             force_insert=force_insert,
             force_update=force_update,
-            using=using,
             update_fields=update_fields,
         )
 
@@ -972,8 +1064,9 @@ class Model(AltersData, metaclass=ModelBase):
         if cls._meta.proxy:
             cls = cls._meta.concrete_model
         meta = cls._meta
+        # Skip proxies, but keep the origin as the proxy model.
         if not meta.auto_created:
-            pre_save.send(
+            signals.pre_save.send(
                 sender=origin,
                 instance=self,
                 raw=raw,
@@ -1006,9 +1099,9 @@ class Model(AltersData, metaclass=ModelBase):
         # Once saved, this is no longer a to-be-added instance.
         self._state.adding = False
 
-        # Signal that the save is complete
+        # Signal that the save is complete.
         if not meta.auto_created:
-            post_save.send(
+            signals.post_save.send(
                 sender=origin,
                 instance=self,
                 created=(not updated),
@@ -1018,6 +1111,64 @@ class Model(AltersData, metaclass=ModelBase):
             )
 
     save_base.alters_data = True
+
+    async def asave_base(
+        self,
+        session,
+        raw=False,
+        force_insert=False,
+        force_update=False,
+        using=None,
+        update_fields=None,
+    ):
+        using = using or router.db_for_write(self.__class__, instance=self)
+        assert not (force_insert and (force_update or update_fields))
+        assert update_fields is None or update_fields
+        cls = origin = self.__class__
+        if cls._meta.proxy:
+            cls = cls._meta.concrete_model
+        meta = cls._meta
+        if not meta.auto_created:
+            await sync_to_async(signals.pre_save.send)(
+                sender=origin,
+                instance=self,
+                raw=raw,
+                using=using,
+                update_fields=update_fields,
+            )
+        async with session.atomic():
+            parent_inserted = False
+            if not raw:
+                force_insert = self._validate_force_insert(force_insert)
+                parent_inserted = await self._asave_parents(
+                    session,
+                    cls,
+                    using,
+                    update_fields,
+                    force_insert,
+                )
+            updated = await self._asave_table(
+                session,
+                raw,
+                cls,
+                force_insert or parent_inserted,
+                force_update,
+                using,
+                update_fields,
+            )
+        self._state.db = using
+        self._state.adding = False
+        if not meta.auto_created:
+            await sync_to_async(signals.post_save.send)(
+                sender=origin,
+                instance=self,
+                created=(not updated),
+                update_fields=update_fields,
+                raw=raw,
+                using=using,
+            )
+
+    asave_base.alters_data = True
 
     def _save_parents(
         self, cls, using, update_fields, force_insert, updated_parents=None
@@ -1062,6 +1213,47 @@ class Model(AltersData, metaclass=ModelBase):
                 # the related object cache, in case it's been accidentally
                 # populated. A fresh instance will be re-built from the
                 # database if necessary.
+                if field.is_cached(self):
+                    field.delete_cached_value(self)
+        return inserted
+
+    async def _asave_parents(
+        self, session, cls, using, update_fields, force_insert, updated_parents=None
+    ):
+        meta = cls._meta
+        inserted = False
+        if updated_parents is None:
+            updated_parents = {}
+        for parent, field in meta.parents.items():
+            if (
+                field
+                and getattr(self, parent._meta.pk.attname) is None
+                and getattr(self, field.attname) is not None
+            ):
+                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+            if (parent_updated := updated_parents.get(parent)) is None:
+                parent_inserted = await self._asave_parents(
+                    session,
+                    cls=parent,
+                    using=using,
+                    update_fields=update_fields,
+                    force_insert=force_insert,
+                    updated_parents=updated_parents,
+                )
+                updated = await self._asave_table(
+                    session,
+                    cls=parent,
+                    using=using,
+                    update_fields=update_fields,
+                    force_insert=parent_inserted or issubclass(parent, force_insert),
+                )
+                if not updated:
+                    inserted = True
+                updated_parents[parent] = updated
+            elif not parent_updated:
+                inserted = True
+            if field:
+                setattr(self, field.attname, self._get_pk_val(parent._meta))
                 if field.is_cached(self):
                     field.delete_cached_value(self)
         return inserted
@@ -1203,6 +1395,131 @@ class Model(AltersData, metaclass=ModelBase):
                 self._assign_returned_values(results[0], returning_fields)
         return updated
 
+    async def _asave_table(
+        self,
+        session,
+        raw=False,
+        cls=None,
+        force_insert=False,
+        force_update=False,
+        using=None,
+        update_fields=None,
+    ):
+        meta = cls._meta
+        pk_fields = meta.pk_fields
+        non_pks_non_generated = [
+            f
+            for f in meta.local_concrete_fields
+            if f not in pk_fields and not f.generated
+        ]
+
+        if update_fields:
+            non_pks_non_generated = [
+                f
+                for f in non_pks_non_generated
+                if f.name in update_fields or f.attname in update_fields
+            ]
+
+        if not self._is_pk_set(meta):
+            pk_val = meta.pk.get_pk_value_on_save(self)
+            setattr(self, meta.pk.attname, pk_val)
+        pk_set = self._is_pk_set(meta)
+        if not pk_set and (force_update or update_fields):
+            raise ValueError("Cannot force an update in save() with no primary key.")
+        updated = False
+        if (
+            not raw
+            and not force_insert
+            and not force_update
+            and self._state.adding
+            and all(f.has_default() or f.has_db_default() for f in meta.pk_fields)
+        ):
+            force_insert = True
+        if pk_set and not force_insert:
+            base_qs = cls._base_manager.using(using)
+            values = [
+                (
+                    f,
+                    None,
+                    (getattr(self, f.attname) if raw else f.pre_save(self, False)),
+                )
+                for f in non_pks_non_generated
+            ]
+            forced_update = update_fields or force_update
+            pk_val = self._get_pk_val(meta)
+            returning_fields = [
+                f
+                for f in meta.local_concrete_fields
+                if (
+                    f.generated
+                    and f.referenced_fields.intersection(non_pks_non_generated)
+                )
+            ]
+            for field, _model, value in values:
+                if (update_fields is None or field.name in update_fields) and hasattr(
+                    value, "resolve_expression"
+                ):
+                    returning_fields.append(field)
+            results = await self._ado_update(
+                session,
+                base_qs,
+                using,
+                pk_val,
+                values,
+                update_fields,
+                forced_update,
+                returning_fields,
+            )
+            if results:
+                self._assign_returned_values(results[0], returning_fields)
+                updated = True
+            elif force_update:
+                raise self.NotUpdated("Forced update did not affect any rows.")
+            elif update_fields:
+                raise self.NotUpdated(
+                    "Save with update_fields did not affect any rows."
+                )
+        if not updated:
+            if meta.order_with_respect_to:
+                raise NotImplementedError(
+                    "asave() does not yet support order_with_respect_to."
+                )
+            insert_fields = [
+                f
+                for f in meta.local_concrete_fields
+                if not f.generated and (pk_set or f is not meta.auto_field)
+            ]
+            returning_fields = list(meta.db_returning_fields)
+            can_return_columns_from_insert = connections[
+                using
+            ].features.can_return_columns_from_insert
+            for field in insert_fields:
+                value = (
+                    getattr(self, field.attname)
+                    if raw
+                    else field.pre_save(self, add=True)
+                )
+                if hasattr(value, "resolve_expression"):
+                    if field not in returning_fields:
+                        returning_fields.append(field)
+                elif (
+                    field.db_returning
+                    and not can_return_columns_from_insert
+                    and not (pk_set and field is meta.auto_field)
+                ):
+                    returning_fields.remove(field)
+            results = await self._ado_insert(
+                session,
+                cls._base_manager,
+                using,
+                insert_fields,
+                returning_fields,
+                raw,
+            )
+            if results:
+                self._assign_returned_values(results[0], returning_fields)
+        return updated
+
     def _do_update(
         self,
         base_qs,
@@ -1243,12 +1560,47 @@ class Model(AltersData, metaclass=ModelBase):
             return [()] if filtered.exists() else []
         return filtered._update(values, returning_fields)
 
+    async def _ado_update(
+        self,
+        session,
+        base_qs,
+        using,
+        pk_val,
+        values,
+        update_fields,
+        forced_update,
+        returning_fields,
+    ):
+        filtered = base_qs.filter(pk=pk_val)
+        if not values:
+            if update_fields is not None or await filtered.aexists(session):
+                return [()]
+            return []
+        if self._meta.select_on_save and not forced_update:
+            if not await filtered.aexists(session):
+                return []
+            results = await filtered._update_async(session, values, returning_fields)
+            if results:
+                return results
+            return [()] if await filtered.aexists(session) else []
+        return await filtered._update_async(session, values, returning_fields)
+
     def _do_insert(self, manager, using, fields, returning_fields, raw):
         """
         Do an INSERT. If returning_fields is defined then this method should
         return the newly created data for the model.
         """
         return manager._insert(
+            [self],
+            fields=fields,
+            returning_fields=returning_fields,
+            using=using,
+            raw=raw,
+        )
+
+    async def _ado_insert(self, session, manager, using, fields, returning_fields, raw):
+        return await manager.get_queryset()._insert_async(
+            session,
             [self],
             fields=fields,
             returning_fields=returning_fields,
@@ -1332,11 +1684,16 @@ class Model(AltersData, metaclass=ModelBase):
 
     delete.alters_data = True
 
-    async def adelete(self, using=None, keep_parents=False):
-        return await sync_to_async(self.delete)(
-            using=using,
-            keep_parents=keep_parents,
-        )
+    async def adelete(self, session, using=None, keep_parents=False):
+        if not self._is_pk_set():
+            raise ValueError(
+                "%s object can't be deleted because its %s attribute is set "
+                "to None." % (self._meta.object_name, self._meta.pk.attname)
+            )
+        using = using or router.db_for_write(self.__class__, instance=self)
+        collector = Collector(using=using, origin=self)
+        await collector.acollect(session, [self], keep_parents=keep_parents)
+        return await collector.adelete(session)
 
     adelete.alters_data = True
 

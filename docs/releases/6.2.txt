@@ -108,10 +108,9 @@ Asynchronous views
 Cache
 ~~~~~
 
-* Subclasses of ``BaseDatabaseCache`` now support :ref:`
-  culling <_database-caching>` on a percentage of writes as an optimization.
-  The default is 10%, and may be configured using the ``CULL_PROBABILITY``
-  option.
+* Subclasses of ``BaseDatabaseCache`` now support :ref:`culling
+  <database-caching>` on a percentage of writes as an optimization. The
+  default is 10%, and may be configured using the ``CULL_PROBABILITY`` option.
 
 CSP
 ~~~
@@ -234,10 +233,7 @@ URLs
 Utilities
 ~~~~~~~~~
 
-* The new ``django.utils.warnings`` module provides
-  :func:`~django.utils.warnings.django_file_prefixes`, which returns the file
-  path prefix of the Django package for use as the ``skip_file_prefixes``
-  argument of :func:`warnings.warn`.
+* ...
 
 Validators
 ~~~~~~~~~~
@@ -278,6 +274,11 @@ Features deprecated in 6.2
 
 Miscellaneous
 -------------
+
+* Calling :meth:`.QuerySet.aiterator` after ``prefetch_related()`` without
+  providing a ``chunk_size`` is deprecated. It currently falls back to a
+  ``chunk_size`` of 2000, but a :exc:`ValueError` will be raised in
+  Django 7.1.
 
 * The ``safe`` parameter is deprecated from :class:`~django.http.JsonResponse`.
   Omitting the argument is equivalent to the prior ``safe=False`` usage.
