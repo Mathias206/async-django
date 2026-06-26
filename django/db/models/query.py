@@ -636,23 +636,41 @@ class QuerySet(AltersData):
         )
         return self._iterator(use_chunked_fetch, chunk_size)
 
-    async def aiterator(self, session, chunk_size=2000):
+    async def aiterator(self, session, chunk_size=None):
         """
         An asynchronous iterator over the results from applying this QuerySet
         to the database.
         """
-        if chunk_size <= 0:
+        # Adapted from upstream commit ca5746b868 to keep the explicit
+        # AsyncSession argument and use the native async execution path.
+        if chunk_size is None:
+            if self._prefetch_related_lookups:
+                # RemovedInDjango71Warning: Replace the warning with:
+                # raise ValueError(
+                #     "chunk_size must be provided when using "
+                #     "QuerySet.aiterator() after prefetch_related()."
+                # )
+                warnings.warn(
+                    "Using QuerySet.aiterator() after prefetch_related() without "
+                    "providing a chunk_size is deprecated and will raise a "
+                    "ValueError in Django 7.1.",
+                    category=RemovedInDjango71Warning,
+                    skip_file_prefixes=django_file_prefixes(),
+                )
+                # RemovedInDjango71Warning: When the deprecation ends, remove.
+                chunk_size = 2000
+        elif chunk_size <= 0:
             raise ValueError("Chunk size must be strictly positive.")
-        if self._prefetch_related_lookups:
-            raise NotImplementedError(
-                "prefetch_related() is not yet supported in the async QuerySet path."
-            )
         # For now, materialize the full result set. True server-side async
         # cursors can be added later.
         compiler = self._async_compiler(session)
         chunks = await compiler.execute_sql_async(MULTI, session=session)
-        iterable = self._iterable_class(self, results=chunks, compiler=compiler)
-        for item in iterable:
+        results = list(self._iterable_class(self, results=chunks, compiler=compiler))
+        if self._prefetch_related_lookups:
+            await aprefetch_related_objects(
+                results, *self._prefetch_related_lookups
+            )
+        for item in results:
             yield item
 
     async def aall(self, session):

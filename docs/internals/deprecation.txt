@@ -126,6 +126,9 @@ details on these changes.
 * :meth:`.QuerySet.select_related` will raise :exc:`TypeError` if passed
   ``True`` rather than :exc:`AttributeError`.
 
+* Calling :meth:`.QuerySet.aiterator` after :meth:`.QuerySet.prefetch_related`
+  without providing a ``chunk_size`` will raise :exc:`ValueError`.
+
 * :class:`.ModelAdmin` will raise :exc:`ValueError` if subclassed with its
   :attr:`.list_select_related` attribute set to ``True``.
 
